@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Vietnam Map</title>
+  <script src="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.js"></script>
+  <link href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css" rel="stylesheet">
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}body{font-family:system-ui,sans-serif}
+    #map{width:100vw;height:100vh}
+    #panel{position:absolute;top:12px;left:12px;z-index:10;background:#fff;
+      border-radius:14px;padding:14px;box-shadow:0 4px 20px rgba(0,0,0,.18);width:300px}
+    h2{font-size:13px;font-weight:600;margin-bottom:10px;display:flex;align-items:center;gap:6px}
+    .dot{width:8px;height:8px;border-radius:50%;background:#ccc;flex-shrink:0}
+    .dot.ok{background:#1D9E75}.dot.warn{background:#f59e0b}.dot.err{background:#ef4444}
+    .tabs{display:flex;gap:4px;margin-bottom:10px}
+    .tab{flex:1;padding:5px;text-align:center;font-size:11px;
+      border:1px solid #e8e8e8;border-radius:6px;cursor:pointer;color:#666}
+    .tab.on{background:#1D9E75;color:#fff;border-color:#1D9E75}
+    input{width:100%;padding:7px 10px;border:1px solid #e8e8e8;
+      border-radius:8px;font-size:12px;outline:none;margin-bottom:6px}
+    input:focus{border-color:#1D9E75}input[readonly]{background:#f9f9f9}
+    .btn{padding:7px 0;border:none;border-radius:8px;cursor:pointer;
+      font-size:12px;font-weight:500;width:100%;margin-bottom:4px}
+    .g{background:#1D9E75;color:#fff}.b{background:#378ADD;color:#fff}.gr{background:#f0f0f0;color:#555}
+    .modes{display:flex;gap:4px;margin-bottom:6px}
+    .mode{flex:1;padding:5px;text-align:center;font-size:11px;
+      border:1px solid #e8e8e8;border-radius:6px;cursor:pointer;color:#555}
+    .mode.on{background:#378ADD;color:#fff;border-color:#378ADD}
+    .res{max-height:180px;overflow-y:auto;margin-top:4px;font-size:12px}
+    .item{padding:6px 8px;border-bottom:1px solid #f5f5f5;cursor:pointer;border-radius:6px}
+    .item:hover{background:#f9f9f9}.item b{display:block;color:#111}.item small{color:#999}
+    .box{margin-top:8px;padding:8px;border-radius:8px;font-size:12px;line-height:1.6}
+    .box.green{background:#f0faf5}.box.blue{background:#e8f4fd}
+    .box.warn{background:#fff8e1;color:#666;font-size:11px}
+    #tab-rev,#tab-route{display:none}
+  </style>
+</head>
+<body>
+<div id="panel">
+  <h2><div class="dot" id="dot"></div>Vietnam Map Server</h2>
+  <div class="tabs">
+    <div class="tab on" onclick="switchTab('search')">Tim kiem</div>
+    <div class="tab" onclick="switchTab('rev')">Dia chi</div>
+    <div class="tab" onclick="switchTab('route')">Chi duong</div>
+  </div>
+  <div id="tab-search">
+    <input id="q" placeholder="Nhap ten duong, dia diem..." onkeydown="if(event.key==='Enter')search()">
+    <button class="btn g" onclick="search()">Tim kiem</button>
+    <div class="res" id="res"></div>
+  </div>
+  <div id="tab-rev">
+    <p style="font-size:11px;color:#888;margin-bottom:8px">Click vao diem bat ky tren ban do</p>
+    <div id="rev-box"></div>
+  </div>
+  <div id="tab-route">
+    <input id="fi" placeholder="Diem A — click tren ban do" readonly>
+    <input id="ti" placeholder="Diem B — click tren ban do" readonly>
+    <div class="modes">
+      <div class="mode on" id="md" onclick="setMode('driving')">Xe hoi</div>
+      <div class="mode" id="mc" onclick="setMode('cycling')">Xe dap</div>
+      <div class="mode" id="mw" onclick="setMode('walking')">Di bo</div>
+    </div>
+    <div style="display:flex;gap:6px">
+      <button class="btn b" style="flex:1;margin:0" onclick="findRoute()">Tim duong</button>
+      <button class="btn gr" style="width:56px;margin:0" onclick="clearRoute()">Xoa</button>
+    </div>
+    <div id="rinfo"></div>
+  </div>
+</div>
+<div id="map"></div>
+<script>
+let tab='search',mode='driving',rpts=[],rmks=[]
+const map=new maplibregl.Map({container:'map',style:{version:8,
+  sources:{osm:{type:'vector',tiles:[location.origin+'/tiles/{z}/{x}/{y}'],
+    minzoom:0,maxzoom:14,attribution:'OpenStreetMap contributors'}},
+  layers:[
+    {id:'bg',type:'background',paint:{'background-color':'#f0ebe3'}},
+    {id:'water',type:'fill',source:'osm','source-layer':'water',paint:{'fill-color':'#a8d5e2'}},
+    {id:'waterway',type:'line',source:'osm','source-layer':'waterway',paint:{'line-color':'#89c4d6','line-width':1}},
+    {id:'land',type:'fill',source:'osm','source-layer':'land',paint:{'fill-color':'#dde8c8','fill-opacity':0.4}},
+    {id:'road-major',type:'line',source:'osm','source-layer':'roads',
+      filter:['in',['get','kind'],['literal',['motorway','trunk','primary']]],
+      paint:{'line-color':'#f5a623','line-width':['interpolate',['linear'],['zoom'],6,0.5,14,5]}},
+    {id:'road-mid',type:'line',source:'osm','source-layer':'roads',
+      filter:['in',['get','kind'],['literal',['secondary','tertiary']]],
+      paint:{'line-color':'#fff','line-width':['interpolate',['linear'],['zoom'],10,0.5,14,3]}},
+    {id:'road-local',type:'line',source:'osm','source-layer':'roads',
+      minzoom:13,paint:{'line-color':'#fff','line-width':1.5}},
+  ]},center:[106.7,16.0],zoom:5})
+map.addControl(new maplibregl.NavigationControl(),'bottom-right')
+map.addControl(new maplibregl.ScaleControl(),'bottom-left')
+
+fetch('/health').then(r=>r.json()).then(d=>{
+  document.getElementById('dot').className='dot '+(d.status==='ok'?'ok':'warn')
+}).catch(()=>document.getElementById('dot').className='dot err')
+
+map.on('click',async e=>{
+  const{lng,lat}=e.lngLat
+  if(tab==='rev'){
+    const d=await fetch('/reverse?lat='+lat+'&lon='+lng).then(r=>r.json())
+    const road=d.address.road||'Khong ro ten duong'
+    const addr=[d.address.ward,d.address.district,d.address.province].filter(Boolean).join(', ')
+    document.getElementById('rev-box').innerHTML=
+      '<div class="box green"><b>'+road+'</b><br>'+(addr||'Khong xac dinh duoc khu vuc')+
+      '<br><small style="color:#aaa">'+lat.toFixed(5)+', '+lng.toFixed(5)+'</small></div>'
+    new maplibregl.Popup().setLngLat([lng,lat])
+      .setHTML('<b>'+road+'</b>'+(addr?'<br><small>'+addr+'</small>':'')).addTo(map)
+  }
+  if(tab==='route'&&rpts.length<2){
+    rpts.push([lng,lat])
+    const isA=rpts.length===1
+    const el=document.createElement('div')
+    el.textContent=isA?'A':'B'
+    Object.assign(el.style,{width:'24px',height:'24px',borderRadius:'50%',
+      border:'2px solid #fff',display:'flex',alignItems:'center',justifyContent:'center',
+      color:'#fff',fontSize:'11px',fontWeight:'700',
+      background:isA?'#1D9E75':'#E24B4A',boxShadow:'0 2px 6px rgba(0,0,0,.3)'})
+    rmks.push(new maplibregl.Marker({element:el}).setLngLat([lng,lat]).addTo(map))
+    document.getElementById(isA?'fi':'ti').value=lat.toFixed(4)+', '+lng.toFixed(4)
+  }
+})
+
+function switchTab(t){tab=t
+  document.querySelectorAll('.tab').forEach((el,i)=>el.classList.toggle('on',['search','rev','route'][i]===t))
+  document.getElementById('tab-search').style.display=t==='search'?'':'none'
+  document.getElementById('tab-rev').style.display=t==='rev'?'':'none'
+  document.getElementById('tab-route').style.display=t==='route'?'':'none'}
+
+function setMode(m){mode=m
+  document.querySelectorAll('.mode').forEach(el=>el.classList.remove('on'))
+  document.getElementById('m'+m[0]).classList.add('on')}
+
+async function search(){
+  const q=document.getElementById('q').value.trim();if(!q)return
+  const c=map.getCenter()
+  const data=await fetch('/search?q='+encodeURIComponent(q)+'&limit=8&lat='+c.lat+'&lon='+c.lng).then(r=>r.json())
+  const box=document.getElementById('res')
+  if(!data.features?.length){box.innerHTML='<div style="padding:8px;color:#aaa;font-size:12px">Khong tim thay</div>';return}
+  box.innerHTML=data.features.map(f=>{
+    const d=f.properties.distance_m
+    const dist=d==null?'':d<1000?' - '+d+'m':' - '+(d/1000).toFixed(1)+'km'
+    return '<div class="item" onclick="flyTo('+f.geometry.coordinates[0]+','+f.geometry.coordinates[1]+',\''+f.properties.name.replace(/'/g,"\\'")+'\')"><b>'+f.properties.name+'</b><small>'+(f.properties.type||'')+dist+'</small></div>'
+  }).join('')}
+
+function flyTo(lon,lat,name){map.flyTo({center:[lon,lat],zoom:16})
+  new maplibregl.Marker({color:'#1D9E75'}).setLngLat([lon,lat])
+    .setPopup(new maplibregl.Popup().setText(name)).addTo(map).togglePopup()}
+
+async function findRoute(){
+  if(rpts.length<2){alert('Click diem A roi diem B tren ban do');return}
+  const[f,t]=rpts,ri=document.getElementById('rinfo')
+  ri.innerHTML='<div style="padding:6px;font-size:12px;color:#888">Dang tinh...</div>'
+  try{
+    const data=await fetch('/route?from_lat='+f[1]+'&from_lon='+f[0]+'&to_lat='+t[1]+'&to_lon='+t[0]+'&mode='+mode).then(r=>r.json())
+    if(data.error){ri.innerHTML='<div style="color:red;font-size:12px">'+data.error+'</div>';return}
+    if(map.getLayer('rl'))map.removeLayer('rl');if(map.getSource('r'))map.removeSource('r')
+    map.addSource('r',{type:'geojson',data:data.geojson})
+    map.addLayer({id:'rl',type:'line',source:'r',paint:{'line-color':'#378ADD','line-width':4,'line-opacity':.85}})
+    ri.innerHTML='<div class="box blue"><b>'+data.distance_km+' km</b> - <b>'+data.duration_text+'</b>'
+      +(data.roads_nearby?.length?'<br><small>Qua: '+data.roads_nearby.slice(0,3).join(', ')+'</small>':'')
+      +'</div><div class="box warn">'+data.note+'</div>'
+  }catch(e){ri.innerHTML='<div style="color:red;font-size:12px">'+e.message+'</div>'}}
+
+function clearRoute(){rpts=[];rmks.forEach(m=>m.remove());rmks=[]
+  if(map.getLayer('rl'))map.removeLayer('rl');if(map.getSource('r'))map.removeSource('r')
+  document.getElementById('fi').value='';document.getElementById('ti').value=''
+  document.getElementById('rinfo').innerHTML=''}
+</script>
+</body>
+</html>
