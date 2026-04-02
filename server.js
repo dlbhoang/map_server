@@ -49,6 +49,7 @@ const gzip   = promisify(zlib.gzip)
 const gunzip = promisify(zlib.gunzip)
 
 const tileCache = new Map()
+const osmTileCache = new Map()
 function cachePut(k, v, max = 4000) {
   if (tileCache.size >= max) tileCache.delete(tileCache.keys().next().value)
   tileCache.set(k, v)
@@ -426,6 +427,104 @@ async function renderMapByCorners(getTile, {
     bounds: { tlLat: topLeftLat, tlLon: topLeftLon, brLat: bottomRightLat, brLon: bottomRightLon },
     width, height,
   }
+}
+
+// ══════════════════════════════════════════════════════════
+// RENDER OSM — ghép tile PNG từ openstreetmap.org bằng sharp
+// Không cần maplibre-gl-native
+// ══════════════════════════════════════════════════════════
+
+async function fetchOsmTile(z, x, y) {
+  const cacheKey = `osm:${z}/${x}/${y}`
+  if (osmTileCache.has(cacheKey)) return osmTileCache.get(cacheKey)
+  const url = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
+  const res = await fetch(url, { headers: { 'User-Agent': 'VietnamMapServer/1.0' } })
+  if (!res.ok) throw new Error(`OSM tile ${z}/${x}/${y} → HTTP ${res.status}`)
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (osmTileCache.size >= 2000) osmTileCache.delete(osmTileCache.keys().next().value)
+  osmTileCache.set(cacheKey, buf)
+  return buf
+}
+
+async function renderMapOSM({
+  centerLat, centerLon, width = 256, height = 256, zoom = 15,
+  route = [], showMarkers = false,
+  startLat, startLon, endLat, endLon,
+}) {
+  const TILE = 256
+  const [cx, cy] = latLonToWorldPixel(centerLat, centerLon, zoom)
+  const halfW = width / 2, halfH = height / 2
+
+  // Tính range tile cần fetch
+  const x0 = cx - halfW, y0 = cy - halfH
+  const tileXmin = Math.floor(x0 / TILE)
+  const tileYmin = Math.floor(y0 / TILE)
+  const tileXmax = Math.floor((cx + halfW - 1) / TILE)
+  const tileYmax = Math.floor((cy + halfH - 1) / TILE)
+
+  // Fetch tất cả tiles song song
+  const fetches = []
+  for (let ty = tileYmin; ty <= tileYmax; ty++) {
+    for (let tx = tileXmin; tx <= tileXmax; tx++) {
+      fetches.push(
+        fetchOsmTile(zoom, tx, ty)
+          .then(buf => ({ tx, ty, buf }))
+          .catch(() => ({ tx, ty, buf: null }))
+      )
+    }
+  }
+  const tiles = await Promise.all(fetches)
+
+  // Bước 1: tạo canvas xám nền
+  const canvas = await sharp({
+    create: { width, height, channels: 3, background: { r: 220, g: 220, b: 220 } }
+  }).png().toBuffer()
+
+  // Bước 2: composite tất cả tiles OSM lên canvas
+  const tileComposites = []
+  for (const { tx, ty, buf } of tiles) {
+    if (!buf) continue
+    const left = Math.round(tx * TILE - x0)
+    const top  = Math.round(ty * TILE - y0)
+    tileComposites.push({ input: buf, left, top })
+  }
+
+  let mapBuf = canvas
+  if (tileComposites.length > 0) {
+    mapBuf = await sharp(canvas).composite(tileComposites).png().toBuffer()
+  }
+
+  // Bước 3: vẽ route + markers lên trên bằng SVG
+  const routeCoords = normalizeRoutePoints(route)
+  if (routeCoords.length > 1 || (showMarkers && (startLat != null || endLat != null))) {
+    let svg = ''
+    if (routeCoords.length > 1) {
+      const pts = routeCoords.map(([lon, lat]) => {
+        const [wx, wy] = latLonToWorldPixel(lat, lon, zoom)
+        return `${(wx - cx + halfW).toFixed(1)},${(wy - cy + halfH).toFixed(1)}`
+      }).join(' ')
+      svg += `<polyline points="${pts}" fill="none" stroke="#000000" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.25"/>`
+      svg += `<polyline points="${pts}" fill="none" stroke="#1a73e8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`
+    }
+    if (showMarkers) {
+      const pin = (lat, lon, color) => {
+        const [wx, wy] = latLonToWorldPixel(lat, lon, zoom)
+        const x = (wx - cx + halfW).toFixed(1), y = (wy - cy + halfH).toFixed(1)
+        return `<circle cx="${x}" cy="${y}" r="11" fill="${color}" stroke="white" stroke-width="3"/>` +
+               `<circle cx="${x}" cy="${y}" r="4.5" fill="white"/>`
+      }
+      if (startLat != null && startLon != null) svg += pin(startLat, startLon, '#34a853')
+      if (endLat   != null && endLon   != null) svg += pin(endLat,   endLon,   '#ea4335')
+    }
+    mapBuf = await sharp(mapBuf).composite([{
+      input: Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">${svg}</svg>`),
+      top: 0, left: 0,
+    }]).png().toBuffer()
+  }
+
+  const [tlLon, tlLat] = worldPixelToLatLon(cx - halfW, cy - halfH, zoom)
+  const [brLon, brLat] = worldPixelToLatLon(cx + halfW, cy + halfH, zoom)
+  return { pngBuffer: mapBuf, bounds: { tlLat, tlLon, brLat, brLon }, width, height }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -1153,6 +1252,108 @@ app.get('/health', async () => {
     },
   }
 })
+
+// ── GET /map/osm/png ─── Render map bằng OSM tiles ──────
+app.get('/map/osm/png', async (req, reply) => {
+  const { lat, lon, width = '512', height = '512', zoom = '15',
+    route: rs, markers = '0', start_lat, start_lon, end_lat, end_lon } = req.query
+  if (!lat || !lon) return reply.code(400).send({ error: 'Cần lat và lon' })
+  const { pngBuffer, bounds } = await renderMapOSM({
+    centerLat: +lat, centerLon: +lon, width: +width, height: +height, zoom: +zoom,
+    route: rs ? JSON.parse(decodeURIComponent(rs)) : [],
+    showMarkers: markers === '1',
+    startLat: start_lat ? +start_lat : null, startLon: start_lon ? +start_lon : null,
+    endLat:   end_lat   ? +end_lat   : null, endLon:   end_lon   ? +end_lon   : null,
+  })
+  return reply
+    .header('Content-Type', 'image/png')
+    .header('X-Map-TL-Lat', bounds.tlLat).header('X-Map-TL-Lon', bounds.tlLon)
+    .header('X-Map-BR-Lat', bounds.brLat).header('X-Map-BR-Lon', bounds.brLon)
+    .send(pngBuffer)
+})
+
+// ── GET /map/osm/route/png ─── Route + render OSM ────────
+app.get('/map/osm/route/png', async (req, reply) => {
+  if (!router) return reply.code(503).send({ error: 'Router chưa sẵn sàng' })
+  const { from_lat, from_lon, to_lat, to_lon,
+    mode = 'driving', width = '640', height = '480', zoom: zoomOverride } = req.query
+  if (!from_lat || !from_lon || !to_lat || !to_lon)
+    return reply.code(400).send({ error: 'Cần: from_lat, from_lon, to_lat, to_lon' })
+
+  const result = router.route(+from_lat, +from_lon, +to_lat, +to_lon, mode)
+  if (result.error) return reply.code(404).send({ error: result.error })
+
+  const coords = result.coordinates  // [[lon,lat], ...]
+  const lons = coords.map(c => c[0]), lats = coords.map(c => c[1])
+  const minLon = Math.min(...lons), maxLon = Math.max(...lons)
+  const minLat = Math.min(...lats), maxLat = Math.max(...lats)
+  const centerLat = (minLat + maxLat) / 2
+  const centerLon = (minLon + maxLon) / 2
+
+  // Tự tính zoom vừa khít route vào canvas (padding 10%)
+  const W = +width, H = +height
+  let zoom
+  if (zoomOverride) {
+    zoom = +zoomOverride
+  } else {
+    const PADDING = 0.88  // 12% padding mỗi phía
+    zoom = 18
+    for (; zoom >= 1; zoom--) {
+      const [x0] = latLonToWorldPixel(centerLat, minLon, zoom)
+      const [x1] = latLonToWorldPixel(centerLat, maxLon, zoom)
+      const [, y0] = latLonToWorldPixel(maxLat, centerLon, zoom)
+      const [, y1] = latLonToWorldPixel(minLat, centerLon, zoom)
+      if ((x1 - x0) <= W * PADDING && (y1 - y0) <= H * PADDING) break
+    }
+  }
+
+  const { pngBuffer, bounds } = await renderMapOSM({
+    centerLat, centerLon, width: W, height: H, zoom,
+    route: coords, showMarkers: true,
+    startLat: +from_lat, startLon: +from_lon,
+    endLat:   +to_lat,   endLon:   +to_lon,
+  })
+  return reply
+    .header('Content-Type', 'image/png')
+    .header('X-Route-Distance-M', result.distance_m)
+    .header('X-Route-Duration-S', result.duration_seconds)
+    .header('X-Route-Duration-Text', encodeURIComponent(result.duration_text))
+    .header('X-Route-Zoom', zoom)
+    .header('X-Map-TL-Lat', bounds.tlLat).header('X-Map-TL-Lon', bounds.tlLon)
+    .header('X-Map-BR-Lat', bounds.brLat).header('X-Map-BR-Lon', bounds.brLon)
+    .send(pngBuffer)
+})
+
+// ── GET /osm/:z/:x/:y — proxy tile từ OpenStreetMap ────
+app.get('/osm/:z/:x/:y', async (req, reply) => {
+  const { z, x, y } = req.params
+  try {
+    const buf = await fetchOsmTile(+z, +x, +y)
+    return reply
+      .header('Content-Type', 'image/png')
+      .header('Cache-Control', 'public, max-age=86400')
+      .header('X-Cache', osmTileCache.has(`osm:${z}/${x}/${y}`) ? 'HIT' : 'MISS')
+      .send(buf)
+  } catch (e) {
+    return reply.code(502).send({ error: e.message })
+  }
+})
+
+// ── GET /osm-style.json — MapLibre raster style dùng OSM
+app.get('/osm-style.json', async () => ({
+  version: 8,
+  sources: {
+    osm: {
+      type: 'raster',
+      tiles: ['/osm/{z}/{x}/{y}'],
+      tileSize: 256,
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  },
+  layers: [{ id: 'osm-tiles', type: 'raster', source: 'osm' }],
+}))
 
 // ── START ───────────────────────────────────────────────
 await app.listen({ port: +PORT, host: '0.0.0.0' })
